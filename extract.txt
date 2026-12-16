@@ -1,0 +1,401 @@
+How report.json was produced (reproducible agent instructions)
+==============================================================
+
+An unattended agent (chart_watch.py, full source below) ran on a cloud VM:
+1. Polled the GA6 page, clicked "Refresh status" until a chart was open.
+2. Opened the chart in headless Chromium (Playwright) and collected the data
+   behind it: chart-library objects (Chart.js / ECharts / Plotly / Highcharts),
+   D3 data bound to SVG elements, data-* / aria-label attributes, network
+   responses, and the text of every hover tooltip (mouse swept across the plot).
+3. Sent the collected data to an LLM with the instruction: "extract the exact
+   revenue for every date code and the assignment ID; prefer exact data over
+   visuals; output whole-dollar integers as JSON".
+4. Validated: assignment ID present, keys D01..Dnn with no gaps, integer values.
+5. Wrote report.json and committed it with README.md and extract.txt in one
+   commit, then submitted the permalink to that commit.
+
+Secrets (tokens, login state) are read from environment/files at runtime and
+are not included here.
+
+----- chart_watch.py -----
+"""
+GA6 Q2 "The chart without a CSV" - runs 24/7 on the VM and works while you sleep.
+
+Every CHECK_EVERY seconds it:
+  1. Opens GA6 (signed in with ga6_login.json) and clicks "Refresh status".
+  2. If a chart is open: opens it and collects the numbers from every place a
+     chart can hide them (network data, chart-library memory, SVG data,
+     hover tooltips).
+  3. Asks the LLM to turn that into {"assignment": ..., "values": {"D01": ...}}
+     and checks the result (whole numbers, D-codes, an assignment ID).
+  4. Commits report.json + README.md + extract.txt to your public GitHub repo
+     in ONE commit and builds the permalink  github.com/<you>/<repo>/blob/<SHA>/report.json
+  5. Pastes the permalink into GA6 and clicks "Submit and grade".
+  6. Sends you a summary in Telegram Saved Messages (optional).
+
+Secrets (GitHub token, LLM key, ga6_login.json) are read from .env / files and
+are never written into the published files.
+"""
+import base64
+import datetime as dt
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+from openai import OpenAI
+from playwright.sync_api import sync_playwright
+
+load_dotenv()
+HERE = Path(__file__).resolve().parent
+GA6_URL = os.environ["GA6_URL"]
+LOGIN_FILE = HERE / os.getenv("GA6_LOGIN_FILE", "ga6_login.json")
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPO = os.environ["GITHUB_REPO"]                 # e.g. rekhahari/tds-ga6-chart
+QUESTION_TITLE = os.getenv("CHART_QUESTION", "The chart without a CSV")
+CHECK_EVERY = int(os.getenv("CHECK_EVERY", "120"))
+MAX_TRIES_PER_WINDOW = int(os.getenv("MAX_TRIES", "3"))
+llm = OpenAI(base_url=os.getenv("LLM_BASE_URL", "https://aipipe.org/openai/v1"),
+             api_key=os.environ["LLM_API_KEY"])
+LLM_MODEL = os.getenv("CHART_LLM_MODEL", os.getenv("LLM_MODEL", "gpt-4.1-mini"))
+
+RUNS = HERE / "chart_runs"
+RUNS.mkdir(exist_ok=True)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                    handlers=[logging.FileHandler(HERE / "chart.log"), logging.StreamHandler(sys.stdout)])
+log = logging.getLogger("chart")
+
+# ---------------------------------------------------------------- browser helpers
+JS_COLLECT = r"""
+() => {
+  const out = {libs: {}, d3: [], attrs: [], text: document.body.innerText.slice(0, 20000)};
+  const safe = (v) => { try { return JSON.parse(JSON.stringify(v)); } catch(e) { return String(v); } };
+  try { if (window.Chart) { const inst = Object.values(window.Chart.instances || {});
+        out.libs.chartjs = inst.map(c => ({labels: safe(c.data.labels), datasets: safe(c.data.datasets.map(d => ({label: d.label, data: d.data})))})); } } catch(e) {}
+  try { if (window.echarts) { out.libs.echarts = [...document.querySelectorAll('div')].map(d => window.echarts.getInstanceByDom(d)).filter(Boolean)
+        .map(i => { const o = i.getOption(); return {xAxis: safe(o.xAxis), series: safe((o.series||[]).map(s => ({name: s.name, data: s.data})))}; }); } } catch(e) {}
+  try { out.libs.plotly = [...document.querySelectorAll('.js-plotly-plot')].map(el => safe((el.data||[]).map(t => ({name: t.name, x: t.x, y: t.y, text: t.text})))); } catch(e) {}
+  try { if (window.Highcharts) out.libs.highcharts = window.Highcharts.charts.filter(Boolean).map(c => c.series.map(s => ({name: s.name, data: s.data.map(p => [p.category ?? p.x, p.y])}))); } catch(e) {}
+  try { if (window.Apex && window.Apex._chartInstances) out.libs.apex = window.Apex._chartInstances.map(c => safe(c.chart.w.config.series)); } catch(e) {}
+  document.querySelectorAll('svg *').forEach(el => {
+    if (el.__data__ !== undefined && out.d3.length < 500) out.d3.push(safe(el.__data__));
+    const a = {};
+    for (const at of el.attributes) if (at.name.startsWith('data-') || at.name === 'aria-label' || at.name === 'title') a[at.name] = at.value;
+    const t = el.querySelector && el.querySelector(':scope > title');
+    if (t) a.title = t.textContent;
+    if (Object.keys(a).length && out.attrs.length < 500) out.attrs.push(a);
+  });
+  return out;
+}
+"""
+
+
+def hover_sweep(page):
+    """Move the mouse across every chart area and record each tooltip text."""
+    seen = []
+    targets = page.locator("canvas, svg").all()
+    for t in targets[:4]:
+        try:
+            box = t.bounding_box()
+        except Exception:
+            box = None
+        if not box or box["width"] < 150 or box["height"] < 80:
+            continue
+        for frac_y in (0.5, 0.3, 0.7):
+            y = box["y"] + box["height"] * frac_y
+            x = box["x"] + 2
+            while x < box["x"] + box["width"] - 2:
+                page.mouse.move(x, y)
+                page.wait_for_timeout(25)
+                txt = page.evaluate("""() => [...document.querySelectorAll(
+                    '[class*=tooltip], [role=tooltip], .tippy-box, #tooltip, .chartjs-tooltip')]
+                    .filter(e => e.offsetParent !== null).map(e => e.innerText.trim()).filter(Boolean).join(' | ')""")
+                if txt and txt not in seen:
+                    seen.append(txt)
+                x += 3
+    # also hover individual SVG marks (bars/points)
+    marks = page.locator("svg circle, svg rect, svg path[class*=point], svg path[class*=bar]").all()
+    for m in marks[:400]:
+        try:
+            m.hover(timeout=300)
+            txt = page.evaluate("""() => [...document.querySelectorAll('[class*=tooltip], [role=tooltip]')]
+                .filter(e => e.offsetParent !== null).map(e => e.innerText.trim()).filter(Boolean).join(' | ')""")
+            if txt and txt not in seen:
+                seen.append(txt)
+        except Exception:
+            pass
+    return seen
+
+
+def question_card(page):
+    """The GA6 card for this question (falls back to the whole page)."""
+    card = page.locator("div.card, section, article").filter(has_text=QUESTION_TITLE)
+    return card.last if card.count() else page.locator("body")
+
+
+def chart_status(page):
+    page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
+    try:
+        page.get_by_text(QUESTION_TITLE).first.wait_for(timeout=30000)
+    except Exception:
+        pass
+    card = question_card(page)
+    try:
+        card.get_by_role("button", name=re.compile("Refresh status", re.I)).click(timeout=10000)
+        page.wait_for_timeout(4000)
+    except Exception:
+        pass
+    text = card.inner_text()
+    if re.search(r"sign in|log in", page.inner_text("body")[:3000], re.I) and QUESTION_TITLE not in page.inner_text("body"):
+        return "logged_out", card
+    if re.search(r"No chart currently available", text, re.I):
+        return "closed", card
+    return "open", card
+
+
+def collect_chart(context, card, run_dir):
+    responses = []
+
+    def on_response(r):
+        try:
+            ct = r.headers.get("content-type", "")
+            if any(k in ct for k in ("json", "javascript", "text/plain", "csv")) and len(responses) < 60:
+                body = r.text()
+                if len(body) < 2_000_000:
+                    responses.append({"url": r.url.split("?")[0], "type": ct, "body": body[:200000]})
+        except Exception:
+            pass
+
+    context.on("response", on_response)
+    link = card.get_by_role("link", name=re.compile("Open your chart", re.I))
+    if not link.count():
+        link = card.get_by_role("button", name=re.compile("Open your chart", re.I))
+    with context.expect_page(timeout=20000) as new_page_info:
+        link.first.click()
+    chart = new_page_info.value
+    chart.wait_for_load_state("networkidle", timeout=60000)
+    chart.wait_for_timeout(3000)
+    chart.screenshot(path=str(run_dir / "chart.png"), full_page=True)
+    data = chart.evaluate(JS_COLLECT)
+    data["tooltips"] = hover_sweep(chart)
+    data["network"] = responses
+    data["chart_url_path"] = chart.url.split("?")[0]
+    (run_dir / "collected.json").write_text(json.dumps(data, indent=1)[:5_000_000])
+    chart.close()
+    return data
+
+
+# ---------------------------------------------------------------- LLM extraction
+def extract_with_llm(data):
+    # keep the prompt small: network bodies that look relevant first
+    net = [r for r in data["network"] if re.search(r"D\d{2}|revenue|value|series|data", r["body"][:5000], re.I)]
+    payload = {
+        "page_text": data["text"][:8000],
+        "chart_library_data": data["libs"],
+        "d3_bound_data": data["d3"][:300],
+        "svg_attributes": data["attrs"][:300],
+        "hover_tooltips": data["tooltips"][:400],
+        "network_responses": [{"url": r["url"], "body": r["body"][:30000]} for r in net[:8]],
+    }
+    prompt = (
+        "Below is everything collected from an interactive revenue chart. Extract the EXACT revenue for "
+        "every date code (D01, D02, ...) and the assignment ID shown on the chart.\n"
+        "Rules: prefer exact numbers from chart_library_data / d3_bound_data / network_responses / "
+        "hover_tooltips over anything visual. Values are whole dollars: strip $ and commas and give integers. "
+        "Include EVERY date code; never invent one. If two sources disagree, prefer the most exact source and "
+        "mention it in notes.\nReply with ONLY JSON: "
+        '{"assignment": "...", "values": {"D01": 123}, "source": "...", "notes": "..."}\n\n'
+        + json.dumps(payload)[:120000]
+    )
+    resp = llm.chat.completions.create(model=LLM_MODEL, temperature=0,
+                                       response_format={"type": "json_object"},
+                                       messages=[{"role": "user", "content": prompt}])
+    return json.loads(resp.choices[0].message.content)
+
+
+def validate(result):
+    problems = []
+    if not isinstance(result.get("assignment"), str) or not result["assignment"].strip():
+        problems.append("missing assignment ID")
+    vals = result.get("values") or {}
+    if not vals:
+        problems.append("no values")
+    clean = {}
+    for k, v in vals.items():
+        if not re.fullmatch(r"D\d+", str(k)):
+            problems.append(f"bad date code {k}")
+        try:
+            clean[str(k)] = int(round(float(str(v).replace(",", "").replace("$", ""))))
+        except ValueError:
+            problems.append(f"non-number for {k}: {v}")
+    nums = sorted(int(k[1:]) for k in clean if re.fullmatch(r"D\d+", k))
+    if nums and nums != list(range(nums[0], nums[-1] + 1)):
+        problems.append(f"gap in date codes: {nums}")
+    return {"assignment": str(result.get("assignment", "")).strip(), "values": dict(sorted(clean.items()))}, problems
+
+
+# ---------------------------------------------------------------- GitHub publish
+EXTRACT_TXT = """How report.json was produced (reproducible agent instructions)
+==============================================================
+
+An unattended agent (chart_watch.py, full source below) ran on a cloud VM:
+1. Polled the GA6 page, clicked "Refresh status" until a chart was open.
+2. Opened the chart in headless Chromium (Playwright) and collected the data
+   behind it: chart-library objects (Chart.js / ECharts / Plotly / Highcharts),
+   D3 data bound to SVG elements, data-* / aria-label attributes, network
+   responses, and the text of every hover tooltip (mouse swept across the plot).
+3. Sent the collected data to an LLM with the instruction: "extract the exact
+   revenue for every date code and the assignment ID; prefer exact data over
+   visuals; output whole-dollar integers as JSON".
+4. Validated: assignment ID present, keys D01..Dnn with no gaps, integer values.
+5. Wrote report.json and committed it with README.md and extract.txt in one
+   commit, then submitted the permalink to that commit.
+
+Secrets (tokens, login state) are read from environment/files at runtime and
+are not included here.
+
+----- chart_watch.py -----
+"""
+
+
+def publish(report, run_note):
+    repo_dir = HERE / "chart_repo"
+    auth = base64.b64encode(f"x-access-token:{GITHUB_TOKEN}".encode()).decode()
+    git = ["git", "-c", f"http.extraHeader=Authorization: Basic {auth}",
+           "-c", "user.name=tds-agent", "-c", "user.email=agent@users.noreply.github.com"]
+    url = f"https://github.com/{GITHUB_REPO}.git"
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir)
+    r = subprocess.run(git + ["clone", "--depth", "1", url, str(repo_dir)], capture_output=True, text=True)
+    if r.returncode != 0:
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", url], cwd=repo_dir, check=True)
+    (repo_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    (repo_dir / "README.md").write_text(
+        f"# GA6 – The chart without a CSV\n\n`report.json` holds the exact revenue per date code for assignment "
+        f"`{report['assignment']}`, extracted by an unattended agent on {dt.datetime.utcnow():%Y-%m-%d %H:%M} UTC.\n\n"
+        f"See `extract.txt` for the extraction script and instructions.\n\nNote: {run_note}\n")
+    (repo_dir / "extract.txt").write_text(EXTRACT_TXT + Path(__file__).read_text())
+    # last safety check: nothing secret or personal in the files
+    for f in ("report.json", "README.md", "extract.txt"):
+        body = (repo_dir / f).read_text()
+        for secret in (GITHUB_TOKEN, os.environ["LLM_API_KEY"]):
+            if secret and secret in body:
+                raise RuntimeError(f"secret found in {f} - not publishing")
+        if re.search(r"[\w.]+@ds\.study\.iitm\.ac\.in|[\w.]+@gmail\.com", body):
+            raise RuntimeError(f"email found in {f} - not publishing")
+    subprocess.run(["git", "add", "report.json", "README.md", "extract.txt"], cwd=repo_dir, check=True)
+    subprocess.run(git + ["commit", "-m", f"report for {report['assignment']}"], cwd=repo_dir,
+                   check=False, capture_output=True)
+    r = subprocess.run(git + ["push", "origin", "HEAD:main"], cwd=repo_dir, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("git push failed: " + r.stderr.replace(GITHUB_TOKEN, "***")[-500:])
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True).stdout.strip()
+    permalink = f"https://github.com/{GITHUB_REPO}/blob/{sha}/report.json"
+    # wait until the file is publicly visible at that commit
+    raw = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/report.json"
+    for _ in range(12):
+        if requests.get(raw, timeout=20).status_code == 200:
+            break
+        time.sleep(5)
+    return permalink
+
+
+# ---------------------------------------------------------------- submit
+def submit(page, permalink):
+    page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
+    card = question_card(page)
+    box = card.get_by_label(re.compile("GitHub report permalink", re.I))
+    if not box.count():
+        box = card.locator("input[type=url], input[type=text], textarea")
+    box.first.fill(permalink)
+    card.get_by_role("button", name=re.compile("Submit and grade", re.I)).click()
+    page.wait_for_timeout(15000)
+    text = card.inner_text()
+    m = re.search(r"Best score:\s*([\d.]+)", text)
+    return (float(m.group(1)) if m else None), text[-600:]
+
+
+def notify(msg):
+    """Optional: send to your Telegram Saved Messages via the P2 agent's session is not possible
+    while the agent holds it, so we use a Telegram *bot* if configured."""
+    tok, chat = os.getenv("NOTIFY_BOT_TOKEN"), os.getenv("NOTIFY_CHAT_ID")
+    if tok and chat:
+        try:
+            requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                          data={"chat_id": chat, "text": msg[:3500]}, timeout=20)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- main loop
+def one_check(p, state):
+    browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+    context = browser.new_context(storage_state=str(LOGIN_FILE), viewport={"width": 1400, "height": 900})
+    page = context.new_page()
+    try:
+        status, card = chart_status(page)
+        state["n"] = state.get("n", 0) + 1
+        if status != state.get("last_status") or state["n"] % 30 == 0:
+            log.info("GA6 check #%d: chart %s", state["n"], status)
+        state["last_status"] = status
+        if status == "logged_out":
+            if not state.get("warned_logout"):
+                log.error("GA6 login expired. Run save_login.py on your laptop and upload ga6_login.json again.")
+                notify("⚠️ GA6 chart agent: login expired. Re-run save_login.py and upload ga6_login.json.")
+                state["warned_logout"] = True
+            return
+        state["warned_logout"] = False
+        if status == "closed":
+            state["tries"] = 0
+            state["best"] = 0
+            return
+        if state.get("tries", 0) >= MAX_TRIES_PER_WINDOW or state.get("best", 0) >= 1:
+            return
+        state["tries"] = state.get("tries", 0) + 1
+        run_dir = RUNS / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        run_dir.mkdir()
+        log.info("Chart is OPEN - attempt %d", state["tries"])
+        data = collect_chart(context, card, run_dir)
+        result = extract_with_llm(data)
+        report, problems = validate(result)
+        (run_dir / "report.json").write_text(json.dumps(report, indent=2))
+        log.info("Extracted %d values for %s (source: %s) problems=%s",
+                 len(report["values"]), report["assignment"], result.get("source"), problems)
+        if "missing assignment ID" in problems or "no values" in problems:
+            notify(f"⚠️ GA6 chart agent could not extract data: {problems}. See {run_dir}")
+            return
+        permalink = publish(report, result.get("notes", ""))
+        log.info("Published %s", permalink)
+        score, tail = submit(page, permalink)
+        state["best"] = max(state.get("best", 0), score or 0)
+        log.info("Submitted. Best score now: %s", score)
+        notify(f"✅ GA6 chart: submitted {permalink}\nBest score: {score}\nProblems: {problems or 'none'}")
+    except Exception as e:
+        log.exception("check failed")
+        notify(f"⚠️ GA6 chart agent error: {e}"[:500])
+    finally:
+        browser.close()
+
+
+def main():
+    once = "--once" in sys.argv
+    state = {}
+    with sync_playwright() as p:
+        while True:
+            one_check(p, state)
+            if once:
+                break
+            time.sleep(CHECK_EVERY)
+
+
+if __name__ == "__main__":
+    main()
