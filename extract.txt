@@ -61,7 +61,7 @@ GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 GITHUB_REPO = os.environ["GITHUB_REPO"]                 # e.g. rekhahari/tds-ga6-chart
 QUESTION_TITLE = os.getenv("CHART_QUESTION", "The chart without a CSV")
 CHECK_EVERY = int(os.getenv("CHECK_EVERY", "120"))
-MAX_TRIES_PER_WINDOW = int(os.getenv("MAX_TRIES", "3"))
+MAX_TRIES_PER_WINDOW = int(os.getenv("MAX_TRIES", "6"))
 llm = OpenAI(base_url=os.getenv("LLM_BASE_URL", "https://aipipe.org/openai/v1"),
              api_key=os.environ["LLM_API_KEY"])
 LLM_MODEL = os.getenv("CHART_LLM_MODEL", os.getenv("LLM_MODEL", "gpt-4.1-mini"))
@@ -160,6 +160,96 @@ def chart_status(page):
     return "open", card
 
 
+JS_TEXT_PLUS = r"""
+() => {
+  const parts = [document.body.innerText];
+  const extra = [];
+  document.querySelectorAll('body *').forEach(e => {
+    for (const p of ['::before', '::after']) {
+      const c = getComputedStyle(e, p).content;
+      if (c && c !== 'none' && c !== 'normal' && c !== '""' && /\d/.test(c)) extra.push(c);
+    }
+    for (const a of ['aria-label', 'title', 'data-value', 'data-revenue', 'value']) {
+      const v = e.getAttribute && e.getAttribute(a);
+      if (v && /\d{3}/.test(v) && extra.length < 400) extra.push(a + '=' + v);
+    }
+  });
+  document.querySelectorAll('[aria-live], [role=status], output').forEach(e => extra.push('LIVE:' + e.textContent.trim()));
+  return parts.join('\n') + '\n[EXTRA] ' + extra.join(' | ');
+}
+"""
+
+NUM = r"(?:\$|USD|US\$|₹)?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,})"
+
+
+def find_value(code, text, baseline):
+    """Find the revenue number shown for `code` in the page text after selecting it."""
+    m = re.search(re.escape(code) + r"[^0-9\n]{0,40}" + NUM, text)
+    if m:
+        return int(m.group(1).replace(",", ""))
+    base_nums = set(re.findall(NUM, baseline))
+    new = [n for n in re.findall(NUM, text) if n not in base_nums]
+    new = [n for n in new if not re.fullmatch(r"(19|20)\d{2}", n.replace(",", ""))]  # skip years
+    if len(set(new)) == 1:
+        return int(new[0].replace(",", ""))
+    return None
+
+
+def click_dates(chart, run_dir):
+    """Select every date (buttons, tabs, <select>, points) one by one and read the exact value."""
+    baseline = chart.evaluate(JS_TEXT_PLUS)
+    codes = sorted(set(re.findall(r"D\d{2}", chart.inner_text("body"))))
+    results = {}
+    shots = {}
+    # a) <select> dropdowns with D-codes
+    for sel in chart.locator("select").all():
+        try:
+            opts = sel.locator("option").all_inner_texts()
+            for o in opts:
+                code = (re.search(r"D\d{2}", o) or [None])[0]
+                if not code or code in results:
+                    continue
+                sel.select_option(label=o)
+                chart.wait_for_timeout(600)
+                txt = chart.evaluate(JS_TEXT_PLUS)
+                shots[code] = str(run_dir / f"{code}.png"); chart.screenshot(path=shots[code])
+                results[code] = {"text": txt[-3000:], "value": find_value(code, txt, baseline)}
+        except Exception as e:
+            log.warning("select failed: %s", e)
+    # b) clickable D-code buttons / tabs / chips
+    for code in codes:
+        if code in results and results[code]["value"] is not None:
+            continue
+        loc = chart.get_by_text(re.compile(r"^\s*" + code + r"\s*$")).first
+        try:
+            loc.scroll_into_view_if_needed(timeout=2000)
+            loc.click(timeout=3000)
+            chart.wait_for_timeout(700)
+            txt = chart.evaluate(JS_TEXT_PLUS)
+            shots[code] = str(run_dir / f"{code}.png"); chart.screenshot(path=shots[code])
+            results[code] = {"text": txt[-3000:], "value": find_value(code, txt, baseline)}
+        except Exception as e:
+            log.warning("click %s failed: %s", code, e)
+    (run_dir / "clicks.json").write_text(json.dumps(results, indent=1))
+    return codes, results, shots
+
+
+def read_value_from_image(code, path):
+    """Last resort: ask the vision model to read the value for `code` from a screenshot."""
+    try:
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        resp = llm.chat.completions.create(model=LLM_MODEL, temperature=0, messages=[{"role": "user", "content": [
+            {"type": "text", "text": f"This screenshot shows a revenue chart after selecting date {code}. "
+                                     f"What exact revenue value (whole dollars) is shown for {code}? "
+                                     "Reply with digits only, no $ or commas. If not visible, reply NONE."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]}])
+        t = resp.choices[0].message.content.strip().replace(",", "")
+        return int(t) if t.isdigit() else None
+    except Exception as e:
+        log.warning("vision read %s failed: %s", code, e)
+        return None
+
+
 def collect_chart(context, card, run_dir):
     responses = []
 
@@ -185,6 +275,14 @@ def collect_chart(context, card, run_dir):
     chart.screenshot(path=str(run_dir / "chart.png"), full_page=True)
     data = chart.evaluate(JS_COLLECT)
     data["tooltips"] = hover_sweep(chart)
+    codes, clicks, shots = click_dates(chart, run_dir)
+    data["codes"] = codes
+    data["clicks"] = {k: v["value"] for k, v in clicks.items()}
+    data["click_texts"] = {k: v["text"][-600:] for k, v in clicks.items()}
+    for code in codes:                      # vision fallback for anything still missing
+        if data["clicks"].get(code) is None and code in shots:
+            data["clicks"][code] = read_value_from_image(code, shots[code])
+    log.info("Click-read values: %s", data["clicks"])
     data["network"] = responses
     data["chart_url_path"] = chart.url.split("?")[0]
     (run_dir / "collected.json").write_text(json.dumps(data, indent=1)[:5_000_000])
@@ -232,8 +330,10 @@ def validate(result):
         if not re.fullmatch(r"D\d+", str(k)):
             problems.append(f"bad date code {k}")
         try:
+            if v is None:
+                raise ValueError
             clean[str(k)] = int(round(float(str(v).replace(",", "").replace("$", ""))))
-        except ValueError:
+        except (ValueError, TypeError):
             problems.append(f"non-number for {k}: {v}")
     nums = sorted(int(k[1:]) for k in clean if re.fullmatch(r"D\d+", k))
     if nums and nums != list(range(nums[0], nums[-1] + 1)):
@@ -365,12 +465,25 @@ def one_check(p, state):
         run_dir.mkdir()
         log.info("Chart is OPEN - attempt %d", state["tries"])
         data = collect_chart(context, card, run_dir)
-        result = extract_with_llm(data)
+        aid = re.search(r"Assignment ID:?\s*([A-Za-z0-9_-]+)", data.get("text", ""))
+        result = {"assignment": aid.group(1) if aid else "", "values": dict(data.get("clicks", {})), "source": "click/select", "notes": ""}
+        if not result["assignment"] or any(v is None for v in result["values"].values()) or not result["values"]:
+            try:
+                llm_res = extract_with_llm(data)
+                result["assignment"] = result["assignment"] or llm_res.get("assignment", "")
+                for k, v in (llm_res.get("values") or {}).items():
+                    if result["values"].get(k) is None and v not in (None, "", "None"):
+                        result["values"][k] = v
+                result["source"] += "+llm"
+            except Exception as e:
+                log.warning("LLM fallback failed: %s", e)
+        for c in data.get("codes", []):
+            result["values"].setdefault(c, None)
         report, problems = validate(result)
         (run_dir / "report.json").write_text(json.dumps(report, indent=2))
         log.info("Extracted %d values for %s (source: %s) problems=%s",
                  len(report["values"]), report["assignment"], result.get("source"), problems)
-        if "missing assignment ID" in problems or "no values" in problems:
+        if problems:
             notify(f"⚠️ GA6 chart agent could not extract data: {problems}. See {run_dir}")
             return
         permalink = publish(report, result.get("notes", ""))
