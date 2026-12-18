@@ -196,41 +196,67 @@ def find_value(code, text, baseline):
 
 
 def click_dates(chart, run_dir):
-    """Select every date (buttons, tabs, <select>, points) one by one and read the exact value."""
+    """Read every date: switch through every week/page/tab view, and in each view
+    select each visible D-code (button, chip, <select> option) and read the exact value."""
     baseline = chart.evaluate(JS_TEXT_PLUS)
-    codes = sorted(set(re.findall(r"D\d{2}", chart.inner_text("body"))))
-    results = {}
-    shots = {}
-    # a) <select> dropdowns with D-codes
-    for sel in chart.locator("select").all():
-        try:
-            opts = sel.locator("option").all_inner_texts()
-            for o in opts:
-                code = (re.search(r"D\d{2}", o) or [None])[0]
-                if not code or code in results:
-                    continue
-                sel.select_option(label=o)
-                chart.wait_for_timeout(600)
+    results, shots = {}, {}
+
+    def read_view():
+        body = chart.inner_text("body")
+        for code in sorted(set(re.findall(r"D\d{2}", body))):
+            if code in results and results[code]["value"] is not None:
+                continue
+            try:
+                loc = chart.get_by_text(re.compile(r"^\s*" + code + r"\s*$")).first
+                if loc.count():
+                    loc.scroll_into_view_if_needed(timeout=2000)
+                    loc.click(timeout=3000)
+                else:  # maybe the D-codes live in a <select>
+                    sel = chart.locator("select", has=chart.locator("option", has_text=code)).first
+                    sel.select_option(label=sel.locator("option", has_text=code).first.inner_text())
+                chart.wait_for_timeout(700)
                 txt = chart.evaluate(JS_TEXT_PLUS)
                 shots[code] = str(run_dir / f"{code}.png"); chart.screenshot(path=shots[code])
                 results[code] = {"text": txt[-3000:], "value": find_value(code, txt, baseline)}
-        except Exception as e:
-            log.warning("select failed: %s", e)
-    # b) clickable D-code buttons / tabs / chips
-    for code in codes:
-        if code in results and results[code]["value"] is not None:
-            continue
-        loc = chart.get_by_text(re.compile(r"^\s*" + code + r"\s*$")).first
+            except Exception as e:
+                log.warning("read %s failed: %s", code, e)
+                results.setdefault(code, {"text": "", "value": None})
+
+    read_view()
+    # switchers: <select> without D-codes (e.g. Week 1 / Week 2)
+    for sel in chart.locator("select").all():
         try:
-            loc.scroll_into_view_if_needed(timeout=2000)
-            loc.click(timeout=3000)
-            chart.wait_for_timeout(700)
-            txt = chart.evaluate(JS_TEXT_PLUS)
-            shots[code] = str(run_dir / f"{code}.png"); chart.screenshot(path=shots[code])
-            results[code] = {"text": txt[-3000:], "value": find_value(code, txt, baseline)}
+            opts = [o.strip() for o in sel.locator("option").all_inner_texts()]
+            if any(re.search(r"D\d{2}", o) for o in opts):
+                continue
+            for o in opts:
+                if not o:
+                    continue
+                sel.select_option(label=o)
+                chart.wait_for_timeout(800)
+                read_view()
         except Exception as e:
-            log.warning("click %s failed: %s", code, e)
+            log.warning("switcher select failed: %s", e)
+    # switchers: buttons / tabs / links like "Week 2", "Page 2", "Next", "More"
+    sw = re.compile(r"^\s*(week|page|part|set|group|tab|batch)\s*\d+\s*$|^\s*(next|more|show more|›|»|>)\s*$", re.I)
+    labels = []
+    for el in chart.locator("button, [role=tab], [role=button], a, label").all():
+        try:
+            t = el.inner_text().strip()
+            if sw.match(t) and t not in labels:
+                labels.append(t)
+        except Exception:
+            pass
+    for t in labels:
+        try:
+            chart.get_by_text(re.compile(r"^\s*" + re.escape(t) + r"\s*$")).first.click(timeout=3000)
+            chart.wait_for_timeout(800)
+            read_view()
+        except Exception as e:
+            log.warning("switcher %s failed: %s", t, e)
+    codes = sorted(results)
     (run_dir / "clicks.json").write_text(json.dumps(results, indent=1))
+    log.info("Dates found across all views: %s", codes)
     return codes, results, shots
 
 
@@ -480,6 +506,8 @@ def one_check(p, state):
         for c in data.get("codes", []):
             result["values"].setdefault(c, None)
         report, problems = validate(result)
+        if re.search(r"both weeks|all weeks|all dates|every date", data.get("text", ""), re.I) and len(report["values"]) <= 7:
+            problems.append(f"only {len(report['values'])} dates found but page asks for all weeks")
         (run_dir / "report.json").write_text(json.dumps(report, indent=2))
         log.info("Extracted %d values for %s (source: %s) problems=%s",
                  len(report["values"]), report["assignment"], result.get("source"), problems)
